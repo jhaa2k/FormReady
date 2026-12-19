@@ -1,0 +1,85 @@
+name: FormReady Windows x64
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: formready-windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          architecture: x64
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-build.txt
+      - name: Install build dependencies
+        run: python -m pip install -r requirements-build.txt
+      - name: Run all automated tests
+        run: python -m unittest discover -s tests -v
+      - name: Build portable executable
+        run: >
+          python -m PyInstaller --onefile --windowed --clean --noconfirm
+          --icon=assets/icon.ico --add-data "assets;assets"
+          --name FormReady --exclude-module pandas --exclude-module numpy main.py
+      - name: Verify bundled application
+        shell: pwsh
+        run: |
+          if (!(Test-Path dist/FormReady.exe)) { throw 'Missing EXE' }
+          $process = Start-Process -FilePath (Resolve-Path dist/FormReady.exe) -ArgumentList '--smoke-test' -Wait -PassThru
+          if (Test-Path formready-smoke.txt) { Get-Content formready-smoke.txt }
+          if ($process.ExitCode -ne 0 -or !(Test-Path formready-smoke.txt)) { throw "Bundled smoke test failed, exit code $($process.ExitCode)" }
+          if (!(Select-String -Path formready-smoke.txt -Pattern '^PASS:')) { throw 'Smoke test did not pass' }
+          Get-FileHash dist/FormReady.exe -Algorithm SHA256 | Format-List
+          python collect_licenses.py
+          Copy-Item LICENSE,LICENSE-AGPL,THIRD_PARTY_NOTICES.md,README.md dist/
+          Get-FileHash dist/FormReady.exe -Algorithm SHA256 | Select-Object Algorithm,Hash,Path | ConvertTo-Json | Set-Content dist/sha256.json
+          $size = (Get-Item dist/FormReady.exe).Length
+          "Portable EXE size: $size bytes" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+      - name: Upload portable EXE and notices
+        uses: actions/upload-artifact@v4
+        with:
+          name: FormReady-Windows-x64-Portable
+          path: |
+            dist/FormReady.exe
+            dist/licenses/
+            dist/LICENSE
+            dist/LICENSE-AGPL
+            dist/THIRD_PARTY_NOTICES.md
+            dist/README.md
+            dist/sha256.json
+          if-no-files-found: error
+      - name: Build per-user installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+          }
+          if (!(Test-Path $iscc)) { throw 'ISCC.exe not found' }
+          & $iscc installer.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed' }
+          if (!(Test-Path installer/FormReady_Setup_x64.exe)) { throw 'Missing setup EXE' }
+          Get-FileHash installer/FormReady_Setup_x64.exe -Algorithm SHA256 | Format-List
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: FormReady-Windows-x64-Installer
+          path: installer/FormReady_Setup_x64.exe
+          if-no-files-found: error
